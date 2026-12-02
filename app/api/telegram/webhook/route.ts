@@ -26,6 +26,29 @@ type TelegramMessage = {
     first_name?: string;
     username?: string;
   };
+  forward_from_chat?: {
+    id?: number | string;
+    title?: string;
+    type?: string;
+    username?: string;
+  };
+  forward_from_message_id?: number;
+  forward_origin?: {
+    chat?: {
+      id?: number | string;
+      title?: string;
+      type?: string;
+      username?: string;
+    };
+    message_id?: number;
+    sender_chat?: {
+      id?: number | string;
+      title?: string;
+      type?: string;
+      username?: string;
+    };
+    type?: string;
+  };
   media_group_id?: string;
   photo?: Array<{
     file_id: string;
@@ -228,6 +251,24 @@ function isGroupChat(message: TelegramMessage) {
   return chatType === "group" || chatType === "supergroup" || chatType === "channel";
 }
 
+function isPrivateChat(message: TelegramMessage) {
+  return message.chat?.type === "private";
+}
+
+function getForwardSource(message: TelegramMessage) {
+  const originChat = message.forward_origin?.chat ?? message.forward_origin?.sender_chat ?? message.forward_from_chat;
+  const chatId = originChat?.id;
+  const messageId = message.forward_origin?.message_id ?? message.forward_from_message_id;
+
+  if (!chatId && !messageId) return null;
+
+  return {
+    chatId: chatId ? String(chatId) : undefined,
+    messageId,
+    title: originChat?.title ?? originChat?.username
+  };
+}
+
 function normalizeGameName(value: string) {
   const gameName = cleanStockText(value);
   if (!gameName) return "";
@@ -421,6 +462,10 @@ function queueEditKey(chatId: number | string, userId: string) {
 
 function groupBlockKey(chatId: number | string) {
   return String(chatId);
+}
+
+function privateRecoveryBlockKey(sourceChatId: number | string, privateChatId: number | string) {
+  return `private-recovery:${privateChatId}:${sourceChatId}`;
 }
 
 function mergeGroupBlock(existingBlock: TelegramGroupStockBlock, block: TelegramGroupStockBlock): TelegramGroupStockBlock {
@@ -835,9 +880,10 @@ function mergeSourceMessages(
 function sourceMessageFromTelegramMessage(
   message: TelegramMessage,
   text: string,
-  imageFileIds = getImageFileIds(message)
+  imageFileIds = getImageFileIds(message),
+  sourceMessageId = message.message_id
 ): TelegramStockSourceMessage | null {
-  if (!message.message_id) return null;
+  if (!sourceMessageId) return null;
 
   const trimmedText = text.trim();
   let kind: TelegramStockSourceMessageKind = imageFileIds.length ? "image" : "other";
@@ -849,7 +895,7 @@ function sourceMessageFromTelegramMessage(
     else kind = "other";
   }
 
-  return { kind, messageId: message.message_id };
+  return { kind, messageId: sourceMessageId };
 }
 
 function parseMoney(value: string) {
@@ -895,7 +941,7 @@ function stripInlinePriceText(value: string) {
 }
 
 function extractSecretCode(value: string) {
-  const match = value.match(/^\s*([a-z]{2,8}\s*#\s*\d+)\b/i);
+  const match = value.match(/(?:^|\n)\s*(?:[^\w\n]{0,4}\s*)?([a-z]{2,8}\s*#\s*\d+)\b/i);
   if (!match) return null;
 
   const normalized = match[1]
@@ -937,7 +983,7 @@ function parseAccountText(value: string, categories: string[]) {
 }
 
 function looksLikePrivateNote(value: string) {
-  return /@|\)\(|gmail|outlook|hotmail|yahoo|password|pass|login/i.test(value);
+  return /@|\)\(|gmail|outlook|hotmail|yahoo|password|pass|login|email|mail|id\s*:|user\s*:|uid/i.test(value);
 }
 
 function parseGroupBlock(block: TelegramGroupStockBlock, categories: string[]) {
@@ -1727,19 +1773,28 @@ function findGroupQueueDuplicate(
   });
 }
 
-async function handleGroupStockMessage(message: TelegramMessage, text: string) {
-  if (!isGroupChat(message)) return false;
-
+async function handleStockBlockMessage(
+  message: TelegramMessage,
+  text: string,
+  source: {
+    blockKey: string;
+    sourceChatId: string;
+    sourceChatTitle?: string;
+    sourceMessageId?: number;
+  }
+) {
   const imageFileIds = getImageFileIds(message);
   const settings = await getSettings();
   const queue = getGroupQueue(settings);
   const now = new Date().toISOString();
-  const sourceChatId = message.chat?.id;
+  const sourceChatId = source.sourceChatId;
+  const sourceChatTitle = source.sourceChatTitle;
+  const sourceMessageId = source.sourceMessageId ?? message.message_id;
   const mediaGroupId = message.media_group_id;
 
   if (!sourceChatId) return false;
 
-  const blockKey = groupBlockKey(sourceChatId);
+  const blockKey = source.blockKey;
   const existingBlock = getGroupBlocks(settings)[blockKey];
 
   if (isCheckmarkSeparator(message, text)) {
@@ -1755,9 +1810,9 @@ async function handleGroupStockMessage(message: TelegramMessage, text: string) {
     await saveGroupBlock(blockKey, {
       createdAt: now,
       imageFileIds: [],
-      sourceChatId: String(sourceChatId),
-      sourceChatTitle: message.chat?.title ?? message.chat?.username,
-      sourceMessageId: message.message_id,
+      sourceChatId,
+      sourceChatTitle,
+      sourceMessageId,
       sourceMessages: [],
       texts: [],
       updatedAt: now
@@ -1769,8 +1824,8 @@ async function handleGroupStockMessage(message: TelegramMessage, text: string) {
     await appendGroupBlockFragment(blockKey, {
       ...existingBlock,
       imageFileIds,
-      sourceMessageId: existingBlock.sourceMessageId ?? message.message_id,
-      sourceMessages: mergeSourceMessages(sourceMessageFromTelegramMessage(message, text, imageFileIds)),
+      sourceMessageId: existingBlock.sourceMessageId ?? sourceMessageId,
+      sourceMessages: mergeSourceMessages(sourceMessageFromTelegramMessage(message, text, imageFileIds, sourceMessageId)),
       texts: text ? [text] : [],
       updatedAt: now
     });
@@ -1781,10 +1836,10 @@ async function handleGroupStockMessage(message: TelegramMessage, text: string) {
     await appendGroupBlockFragment(blockKey, {
       createdAt: now,
       imageFileIds,
-      sourceChatId: String(sourceChatId),
-      sourceChatTitle: message.chat?.title ?? message.chat?.username,
-      sourceMessageId: message.message_id,
-      sourceMessages: mergeSourceMessages(sourceMessageFromTelegramMessage(message, text, imageFileIds)),
+      sourceChatId,
+      sourceChatTitle,
+      sourceMessageId,
+      sourceMessages: mergeSourceMessages(sourceMessageFromTelegramMessage(message, text, imageFileIds, sourceMessageId)),
       texts: text ? [text] : [],
       updatedAt: now
     });
@@ -1793,7 +1848,7 @@ async function handleGroupStockMessage(message: TelegramMessage, text: string) {
 
   if (!text && imageFileIds.length && mediaGroupId) {
     const existingItem = Object.values(queue).find(
-      (item) => item.sourceChatId === String(sourceChatId) && item.mediaGroupId === mediaGroupId
+      (item) => item.sourceChatId === sourceChatId && item.mediaGroupId === mediaGroupId
     );
 
     if (!existingItem) return false;
@@ -1801,7 +1856,7 @@ async function handleGroupStockMessage(message: TelegramMessage, text: string) {
     await saveGroupQueueItem({
       ...existingItem,
       imageFileIds: [...new Set([...existingItem.imageFileIds, ...imageFileIds])].slice(0, 15),
-      sourceMessages: mergeSourceMessages(existingItem.sourceMessages, sourceMessageFromTelegramMessage(message, text, imageFileIds)),
+      sourceMessages: mergeSourceMessages(existingItem.sourceMessages, sourceMessageFromTelegramMessage(message, text, imageFileIds, sourceMessageId)),
       updatedAt: now
     });
     return true;
@@ -1833,17 +1888,17 @@ async function handleGroupStockMessage(message: TelegramMessage, text: string) {
     mediaGroupId,
     secretCode: parsed.secretCode,
     sellingPrice: sellingPrice ?? duplicateQueueItem?.sellingPrice,
-    sourceChatId: String(sourceChatId),
-    sourceChatTitle: message.chat?.title ?? message.chat?.username,
-    sourceMessageId: message.message_id,
-    sourceMessages: mergeSourceMessages(duplicateQueueItem?.sourceMessages, sourceMessageFromTelegramMessage(message, text, imageFileIds)),
+    sourceChatId,
+    sourceChatTitle,
+    sourceMessageId,
+    sourceMessages: mergeSourceMessages(duplicateQueueItem?.sourceMessages, sourceMessageFromTelegramMessage(message, text, imageFileIds, sourceMessageId)),
     status: "pending",
     updatedAt: now
   };
 
   if (missingGroupQueueFields(item).length === 0) {
     try {
-      const created = await createStockAccountFromGroupQueueItem(item, String(sourceChatId), "group-auto");
+      const created = await createStockAccountFromGroupQueueItem(item, sourceChatId, "group-auto");
       if (duplicateQueueItem) {
         await deleteGroupQueueItem(duplicateQueueItem.id);
       }
@@ -1872,6 +1927,47 @@ async function handleGroupStockMessage(message: TelegramMessage, text: string) {
   }
 
   return true;
+}
+
+async function handleGroupStockMessage(message: TelegramMessage, text: string) {
+  if (!isGroupChat(message)) return false;
+
+  const sourceChatId = message.chat?.id;
+  if (!sourceChatId) return false;
+
+  return handleStockBlockMessage(message, text, {
+    blockKey: groupBlockKey(sourceChatId),
+    sourceChatId: String(sourceChatId),
+    sourceChatTitle: message.chat?.title ?? message.chat?.username,
+    sourceMessageId: message.message_id
+  });
+}
+
+async function handlePrivateRecoveryMessage(message: TelegramMessage, text: string) {
+  if (!isPrivateChat(message)) return false;
+
+  const privateChatId = message.chat?.id;
+  if (!privateChatId) return false;
+
+  const forwardSource = getForwardSource(message);
+  const sourceChatId = forwardSource?.chatId ?? String(privateChatId);
+  const blockKey = privateRecoveryBlockKey(sourceChatId, privateChatId);
+  const settings = await getSettings();
+  const existingBlock = getGroupBlocks(settings)[blockKey];
+  const imageFileIds = getImageFileIds(message);
+  const shouldHandle =
+    isCheckmarkSeparator(message, text) ||
+    Boolean(existingBlock) ||
+    Boolean(forwardSource && isGroupStockFragment(text, imageFileIds));
+
+  if (!shouldHandle) return false;
+
+  return handleStockBlockMessage(message, text, {
+    blockKey,
+    sourceChatId,
+    sourceChatTitle: forwardSource?.title ?? "Telegram private recovery",
+    sourceMessageId: forwardSource?.messageId ?? message.message_id
+  });
 }
 
 async function applyDraftEdit(chatId: number | string, key: string, draft: TelegramStockDraft, text: string, settingsCategories: string[]) {
@@ -2524,6 +2620,7 @@ export async function POST(request: Request) {
       await handleGroupStockMessage(message, text);
     } catch (error) {
       await notifyAllowedUsersImportError(error, "Telegram group stock import failed");
+      return NextResponse.json({ ok: false, handled: false }, { status: 500 });
     }
     return jsonOk({ handled: true });
   }
@@ -2536,10 +2633,22 @@ export async function POST(request: Request) {
 
   await setTelegramCommands();
 
+  if (message && isPrivateChat(message)) {
+    try {
+      const handledRecovery = await handlePrivateRecoveryMessage(message, text);
+      if (handledRecovery) {
+        return jsonOk({ handled: true });
+      }
+    } catch (error) {
+      await notifyAllowedUsersImportError(error, "Telegram private recovery import failed");
+      return NextResponse.json({ ok: false, handled: false }, { status: 500 });
+    }
+  }
+
   if (isHelpCommand(text)) {
     await sendTelegramMessage(
       chatId,
-      "Kings Rock Telegram commands:\n/addgame - start a stock draft\n/addgame Game Name - add a saved game name\n/addstock - start a stock draft\n/games - show saved games\n/draft - show current stock draft\n/reviewmissing - review accounts found in groups\n/addallmissing - add complete queued accounts\n/cancelstock - delete current draft\n\nPrivate stock import: forward account screenshots/title, then Gmail/password private note. Buying price is saved as $0 automatically. Selling price is optional and can be added later.\n\nGroup scanner: send ✅, then the account images/title/private note/selling price in any order, then ✅ again. Buying price is saved as $0 automatically. Complete blocks are added without approval."
+      "Kings Rock Telegram commands:\n/addgame - start a stock draft\n/addgame Game Name - add a saved game name\n/addstock - start a stock draft\n/games - show saved games\n/draft - show current stock draft\n/reviewmissing - review accounts found in groups\n/addallmissing - add complete queued accounts\n/cancelstock - delete current draft\n\nPrivate stock import: forward account screenshots/title, then Gmail/password private note. Buying price is saved as $0 automatically. Selling price is optional and can be added later.\n\nPrivate bulk recovery: in this private chat, send ✅, forward one complete stock block (images/title/private note/selling price), then send ✅ again. Repeat per stock. Complete blocks are added without approval; incomplete blocks wait in /reviewmissing.\n\nGroup scanner: send ✅, then the account images/title/private note/selling price in any order, then ✅ again. Buying price is saved as $0 automatically. Complete blocks are added without approval."
     );
     return jsonOk({ handled: true });
   }
