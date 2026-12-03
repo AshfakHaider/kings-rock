@@ -1955,9 +1955,12 @@ async function handlePrivateRecoveryMessage(message: TelegramMessage, text: stri
   const settings = await getSettings();
   const existingBlock = getGroupBlocks(settings)[blockKey];
   const imageFileIds = getImageFileIds(message);
+  if (text.startsWith("/")) return false;
+
+  const hasOpenRecoveryContent = Boolean(existingBlock && (existingBlock.texts.length || existingBlock.imageFileIds.length));
   const shouldHandle =
     isCheckmarkSeparator(message, text) ||
-    Boolean(existingBlock) ||
+    hasOpenRecoveryContent ||
     Boolean(forwardSource && isGroupStockFragment(text, imageFileIds));
 
   if (!shouldHandle) return false;
