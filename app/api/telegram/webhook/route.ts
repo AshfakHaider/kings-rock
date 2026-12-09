@@ -941,22 +941,32 @@ function stripInlinePriceText(value: string) {
 }
 
 function extractSecretCode(value: string) {
-  const match = value.match(/(?:^|\n)\s*(?:[^\w\n]{0,4}\s*)?([a-z]{2,8}\s*#\s*\d+)\b/i);
+  // Old format: "RSL# 10". New RSL format: "A10" (short prefix, no #).
+  // A no-# code is only accepted with a short 1-3 letter prefix so a line
+  // like "Level 5" is not mistaken for a secret code.
+  const match = value.match(/(?:^|\n)\s*(?:[^\w\n]{0,4}\s*)?([a-z]{1,8}\s*#\s*\d+|[a-z]{1,3}\s*\d+)\b/i);
   if (!match) return null;
 
-  const normalized = match[1]
-    .replace(/\s*#\s*/, "# ")
-    .replace(/\s+/g, " ")
-    .trim();
+  const raw = match[1];
+  const normalized = raw.includes("#")
+    ? raw.replace(/\s*#\s*/, "# ").replace(/\s+/g, " ").trim()
+    : raw.replace(/\s+/g, "").trim();
 
   return cleanSecretCode(normalized.replace(/^[a-z]+/i, (prefix) => prefix.toUpperCase()));
 }
 
-function inferGameName(secretCode: string | null | undefined, categories: string[]) {
+function inferGameName(secretCode: string | null | undefined, categories: string[], sourceChatTitle?: string) {
+  // The source chat is the reliable game signal when the code prefix is
+  // ambiguous: RSL's new titles use the bare "A10" code.
+  const sourceTitle = sourceChatTitle?.toLowerCase() ?? "";
+  if (sourceTitle.includes("rsl")) return "RSL";
+  if (sourceTitle.includes("mobile legend")) return "Mobile Legends";
+
   const prefix = secretCode?.match(/^([a-z]+)/i)?.[1]?.toUpperCase();
   if (!prefix) return categories[0] ?? "Mobile Legends";
 
   const aliases: Record<string, string> = {
+    A: "RSL",
     COC: "Clash of Clans",
     ML: "Mobile Legends",
     MLBB: "Mobile Legends"
@@ -970,14 +980,14 @@ function inferGameName(secretCode: string | null | undefined, categories: string
   );
 }
 
-function parseAccountText(value: string, categories: string[]) {
+function parseAccountText(value: string, categories: string[], sourceChatTitle?: string) {
   const cleaned = cleanStockText(stripInlinePriceText(value));
   const secretCode = extractSecretCode(cleaned);
   const accountTitle = secretCode ? stripSecretCodeFromTitle(cleaned, secretCode) : cleaned;
 
   return {
     accountTitle: accountTitle || cleaned,
-    gameName: inferGameName(secretCode, categories),
+    gameName: inferGameName(secretCode, categories, sourceChatTitle),
     secretCode
   };
 }
@@ -1004,7 +1014,7 @@ function parseGroupBlock(block: TelegramGroupStockBlock, categories: string[]) {
     }
 
     if (extractSecretCode(text)) {
-      const parsed = parseAccountText(text, categories);
+      const parsed = parseAccountText(text, categories, block.sourceChatTitle);
       accountTitle = parsed.accountTitle;
       gameName = parsed.gameName;
       secretCode = parsed.secretCode;
@@ -1018,7 +1028,7 @@ function parseGroupBlock(block: TelegramGroupStockBlock, categories: string[]) {
 
   return {
     accountTitle,
-    gameName: gameName || inferGameName(secretCode, categories),
+    gameName: gameName || inferGameName(secretCode, categories, block.sourceChatTitle),
     imageFileIds: [...new Set(block.imageFileIds)].slice(0, 15),
     note: note || undefined,
     secretCode,
@@ -1586,7 +1596,7 @@ function updateGroupQueueItemFromTelegramMessage(
   }
 
   if (extractSecretCode(trimmedText)) {
-    const parsed = parseAccountText(trimmedText, categories);
+    const parsed = parseAccountText(trimmedText, categories, message.chat?.title ?? message.chat?.username);
     return {
       ...nextItem,
       accountTitle: parsed.accountTitle,
@@ -1866,7 +1876,7 @@ async function handleStockBlockMessage(
   if (!secretCode) return false;
 
   const settingsCategories = Array.isArray(settings?.game_categories) ? settings.game_categories : [];
-  const parsed = parseAccountText(text, settingsCategories);
+  const parsed = parseAccountText(text, settingsCategories, sourceChatTitle);
   const duplicateStock = await isDuplicateStockAccount(parsed.secretCode, parsed.accountTitle);
   if (duplicateStock) return true;
 
@@ -1943,6 +1953,60 @@ async function handleGroupStockMessage(message: TelegramMessage, text: string) {
   });
 }
 
+// Repairs a queued stock item that is missing only its title: when the user
+// privately forwards the original title message (e.g. "A10") from the source
+// group, the forwarded message id matches the queued item's stored source
+// message id, so the title can be filled in and the item added if complete.
+// Queue items do not store the raw title text, so the parser fix alone
+// cannot repair items that were queued before it.
+async function repairQueueItemTitleFromForwardedMessage(
+  message: TelegramMessage,
+  text: string,
+  forwardSource: { chatId?: string; messageId?: number; title?: string } | null,
+  privateChatId: number | string
+) {
+  if (!forwardSource?.messageId || !text) return false;
+
+  const secretCode = extractSecretCode(text);
+  if (!secretCode) return false;
+
+  const settings = await getSettings();
+  const queue = getGroupQueue(settings);
+  const item = Object.values(queue).find(
+    (queueItem) =>
+      missingGroupQueueFields(queueItem).includes("title") &&
+      (!forwardSource.chatId || !queueItem.sourceChatId || queueItem.sourceChatId === forwardSource.chatId) &&
+      queueItem.sourceMessages?.some((sourceMessage) => sourceMessage.messageId === forwardSource.messageId)
+  );
+  if (!item) return false;
+
+  const settingsCategories = Array.isArray(settings?.game_categories) ? settings.game_categories : [];
+  const parsed = parseAccountText(text, settingsCategories, forwardSource.title ?? item.sourceChatTitle);
+  const nextItem: TelegramGroupStockQueueItem = {
+    ...item,
+    accountTitle: parsed.accountTitle,
+    gameName: parsed.gameName,
+    secretCode: parsed.secretCode,
+    updatedAt: new Date().toISOString()
+  };
+
+  if (missingGroupQueueFields(nextItem).length === 0) {
+    try {
+      const created = await createStockAccountFromGroupQueueItem(nextItem, String(privateChatId), "private-recovery-repair");
+      await deleteGroupQueueItem(nextItem.id);
+      await notifyAllowedUsersStockAdded(created, nextItem.sellingPrice, nextItem.sourceChatTitle);
+      return true;
+    } catch (error) {
+      await saveGroupQueueItem(nextItem);
+      await notifyAllowedUsersImportError(error, "Could not add repaired missing stock account");
+      return true;
+    }
+  }
+
+  await saveGroupQueueItem(nextItem);
+  return true;
+}
+
 async function handlePrivateRecoveryMessage(message: TelegramMessage, text: string) {
   if (!isPrivateChat(message)) return false;
 
@@ -1956,6 +2020,10 @@ async function handlePrivateRecoveryMessage(message: TelegramMessage, text: stri
   const existingBlock = getGroupBlocks(settings)[blockKey];
   const imageFileIds = getImageFileIds(message);
   if (text.startsWith("/")) return false;
+
+  if (await repairQueueItemTitleFromForwardedMessage(message, text, forwardSource, privateChatId)) {
+    return true;
+  }
 
   const hasOpenRecoveryContent = Boolean(existingBlock && (existingBlock.texts.length || existingBlock.imageFileIds.length));
   const shouldHandle =
@@ -1978,7 +2046,7 @@ async function applyDraftEdit(chatId: number | string, key: string, draft: Teleg
   let nextDraft: TelegramStockDraft | null = null;
 
   if (draft.editingField === "title") {
-    const parsed = parseAccountText(text, settingsCategories);
+    const parsed = parseAccountText(text, settingsCategories, draft.sourceChatTitle);
     nextDraft = {
       ...draft,
       accountTitle: parsed.accountTitle,
@@ -2060,7 +2128,7 @@ async function applyGroupQueueEdit(chatId: number | string, userId: string, text
   let nextItem: TelegramGroupStockQueueItem | null = null;
 
   if (edit.field === "title") {
-    const parsed = parseAccountText(text, Array.isArray(settings?.game_categories) ? settings.game_categories : []);
+    const parsed = parseAccountText(text, Array.isArray(settings?.game_categories) ? settings.game_categories : [], item.sourceChatTitle);
     nextItem = {
       ...item,
       accountTitle: parsed.accountTitle,
@@ -2651,7 +2719,7 @@ export async function POST(request: Request) {
   if (isHelpCommand(text)) {
     await sendTelegramMessage(
       chatId,
-      "Kings Rock Telegram commands:\n/addgame - start a stock draft\n/addgame Game Name - add a saved game name\n/addstock - start a stock draft\n/games - show saved games\n/draft - show current stock draft\n/reviewmissing - review accounts found in groups\n/addallmissing - add complete queued accounts\n/cancelstock - delete current draft\n\nPrivate stock import: forward account screenshots/title, then Gmail/password private note. Buying price is saved as $0 automatically. Selling price is optional and can be added later.\n\nPrivate bulk recovery: in this private chat, send ✅, forward one complete stock block (images/title/private note/selling price), then send ✅ again. Repeat per stock. Complete blocks are added without approval; incomplete blocks wait in /reviewmissing.\n\nGroup scanner: send ✅, then the account images/title/private note/selling price in any order, then ✅ again. Buying price is saved as $0 automatically. Complete blocks are added without approval."
+      "Kings Rock Telegram commands:\n/addgame - start a stock draft\n/addgame Game Name - add a saved game name\n/addstock - start a stock draft\n/games - show saved games\n/draft - show current stock draft\n/reviewmissing - review accounts found in groups\n/addallmissing - add complete queued accounts\n/cancelstock - delete current draft\n\nPrivate stock import: forward account screenshots/title, then Gmail/password private note. Buying price is saved as $0 automatically. Selling price is optional and can be added later.\n\nPrivate bulk recovery: in this private chat, send ✅, forward one complete stock block (images/title/private note/selling price), then send ✅ again. Repeat per stock. Complete blocks are added without approval; incomplete blocks wait in /reviewmissing. If a queued account is missing only its title, forward its title message here and it will be filled in and added.\n\nGroup scanner: send ✅, then the account images/title/private note/selling price in any order, then ✅ again. Buying price is saved as $0 automatically. Complete blocks are added without approval."
     );
     return jsonOk({ handled: true });
   }
