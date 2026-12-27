@@ -3,6 +3,7 @@
 import { randomUUID } from "crypto";
 import { mkdir, writeFile } from "fs/promises";
 import path from "path";
+import sharp from "sharp";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { createAdminClient, createClient, hasSupabaseAdminEnv, hasSupabaseEnv } from "@/lib/supabase/server";
@@ -141,6 +142,34 @@ async function rememberSaleSourceWebsite(source: string) {
     .eq("id", settings.id);
 }
 
+async function optimizeStockImage(file: File) {
+  try {
+    const buffer = Buffer.from(await file.arrayBuffer());
+    const optimized = await sharp(buffer, { animated: false })
+      .rotate()
+      .resize({
+        fit: "inside",
+        height: 1600,
+        width: 1600,
+        withoutEnlargement: true
+      })
+      .flatten({ background: "#ffffff" })
+      .jpeg({
+        mozjpeg: true,
+        quality: 76
+      })
+      .toBuffer();
+
+    return {
+      body: optimized,
+      contentType: "image/jpeg",
+      extension: "jpg"
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function uploadStockImages(formData: FormData) {
   const files = getStockImageFiles(formData);
 
@@ -150,11 +179,16 @@ async function uploadStockImages(formData: FormData) {
   const paths: string[] = [];
 
   for (const file of files) {
-    const extension = file.name.split(".").pop()?.toLowerCase() ?? "jpg";
+    const optimized = file.type.startsWith("image/") ? await optimizeStockImage(file) : null;
+    const extension =
+      optimized?.extension ?? file.name.split(".").pop()?.toLowerCase() ?? "jpg";
     const path = `${new Date().getFullYear()}/${randomUUID()}.${extension}`;
     const { error } = await supabase.storage
       .from("stock-images")
-      .upload(path, file, { upsert: false, contentType: file.type });
+      .upload(path, optimized?.body ?? file, {
+        upsert: false,
+        contentType: optimized?.contentType ?? file.type
+      });
 
     if (error) {
       throw new Error(`Image upload failed: ${error.message}`);
@@ -164,6 +198,61 @@ async function uploadStockImages(formData: FormData) {
   }
 
   return paths;
+}
+
+function stockImagePathFromUrl(value: string | null | undefined) {
+  if (!value) return null;
+  const marker = "/stock-images/";
+  const index = value.indexOf(marker);
+  if (index === -1) return null;
+  const rawPath = value.slice(index + marker.length).split("?")[0];
+  try {
+    return decodeURIComponent(rawPath);
+  } catch {
+    return rawPath;
+  }
+}
+
+// Standing rule: when an account goes to sold, its images are removed from
+// storage directly; all other account info is kept.
+async function deleteSoldAccountImages(stockAccountId: string | null | undefined) {
+  if (!stockAccountId) return;
+
+  try {
+    const supabase = hasSupabaseAdminEnv() ? createAdminClient() : await createClient();
+    const { data: account } = await supabase
+      .from("stock_accounts")
+      .select("image_url,image_urls,image_path,image_paths")
+      .eq("id", stockAccountId)
+      .single();
+
+    if (!account) return;
+
+    const paths = new Set<string>();
+    for (const imagePath of [account.image_path, ...(account.image_paths ?? [])]) {
+      if (imagePath) paths.add(imagePath);
+    }
+    for (const imageUrl of [account.image_url, ...(account.image_urls ?? [])]) {
+      const imagePath = stockImagePathFromUrl(imageUrl);
+      if (imagePath) paths.add(imagePath);
+    }
+
+    if (paths.size) {
+      const { error } = await supabase.storage.from("stock-images").remove([...paths]);
+      if (error) throw new Error(error.message);
+    }
+
+    await supabase
+      .from("stock_accounts")
+      .update({ image_url: null, image_urls: [], image_path: null, image_paths: [] })
+      .eq("id", stockAccountId);
+
+    await logActivity("sold_images_deleted", "stock_accounts", stockAccountId, null, {
+      deleted_paths: [...paths]
+    });
+  } catch (error) {
+    console.error("Failed to delete sold account images", stockAccountId, error);
+  }
 }
 
 async function uploadDailyTaskScreenshots(formData: FormData) {
@@ -738,6 +827,10 @@ export async function saveStockAccount(formData: FormData) {
     throw new Error(result.error.message);
   }
 
+  if (payload.status === "sold" && result.data?.id) {
+    await deleteSoldAccountImages(result.data.id);
+  }
+
   await logActivity(id ? "account_edited" : "account_added", "stock_accounts", id, null, result.data);
   revalidatePath("/stock-accounts");
   revalidatePath("/");
@@ -1234,6 +1327,10 @@ export async function saveSale(formData: FormData) {
 
   if (result.error) {
     throw new Error(result.error.message);
+  }
+
+  if (!id) {
+    await deleteSoldAccountImages(payload.stock_account_id);
   }
 
   await rememberSaleSourceWebsite(saleSource);
