@@ -184,7 +184,7 @@ const DEFAULT_SETTINGS_PAYLOAD = {
 };
 const TELEGRAM_IMAGE_MAX_DIMENSION = 1600;
 const TELEGRAM_IMAGE_QUALITY = 76;
-const TELEGRAM_GROUP_CLOSE_DELAY_MS = 1500;
+const TELEGRAM_GROUP_CLOSE_DELAY_MS = 2500;
 const TELEGRAM_RUNTIME_KEYS = [
   "telegram_stock_drafts",
   "telegram_group_stock_queue",
@@ -422,10 +422,6 @@ function getGroupQueueEdits(settings: SettingsRow | null) {
   return objectMap<TelegramGroupQueueEdit>(settings?.employee_permissions?.telegram_group_queue_edits);
 }
 
-function getGroupBlocks(settings: SettingsRow | null) {
-  return objectMap<TelegramGroupStockBlock>(settings?.employee_permissions?.telegram_group_stock_blocks);
-}
-
 function compactGroupQueue(queue: Record<string, TelegramGroupStockQueueItem>) {
   return Object.fromEntries(
     Object.values(queue)
@@ -468,25 +464,164 @@ function privateRecoveryBlockKey(sourceChatId: number | string, privateChatId: n
   return `private-recovery:${privateChatId}:${sourceChatId}`;
 }
 
-function mergeGroupBlock(existingBlock: TelegramGroupStockBlock, block: TelegramGroupStockBlock): TelegramGroupStockBlock {
+type TelegramBlockFragmentRow = {
+  id: string;
+  block_key: string;
+  source_chat_id: string;
+  source_chat_title: string | null;
+  message_id: number | null;
+  media_group_id: string | null;
+  text: string | null;
+  image_file_ids: string[] | null;
+  source_message: TelegramStockSourceMessage | null;
+  created_at: string;
+};
+
+// Stock blocks are collected as append-only fragment rows, one per incoming
+// message. Concurrent album/title/note/price updates insert separate rows
+// instead of read-merge-writing one shared JSON block, so fragments can no
+// longer overwrite each other. The closing checkmark assembles the block.
+async function insertBlockFragment(
+  blockKey: string,
+  source: { sourceChatId: string; sourceChatTitle?: string; sourceMessageId?: number },
+  message: TelegramMessage,
+  text: string,
+  imageFileIds: string[]
+) {
+  const supabase = createAdminClient();
+  const sourceMessageId = source.sourceMessageId ?? message.message_id;
+  const { error } = await supabase.from("telegram_block_fragments").insert({
+    block_key: blockKey,
+    source_chat_id: source.sourceChatId,
+    source_chat_title: source.sourceChatTitle ?? null,
+    message_id: sourceMessageId ?? null,
+    media_group_id: message.media_group_id ?? null,
+    text: text || null,
+    image_file_ids: imageFileIds,
+    source_message: sourceMessageFromTelegramMessage(message, text, imageFileIds, sourceMessageId)
+  });
+
+  // A unique-violation means Telegram retried an update we already stored.
+  if (error && error.code !== "23505") {
+    throw new Error(error.message);
+  }
+}
+
+async function loadBlockFragments(blockKey: string) {
+  const supabase = createAdminClient();
+  const { data, error } = await supabase
+    .from("telegram_block_fragments")
+    .select(
+      "id,block_key,source_chat_id,source_chat_title,message_id,media_group_id,text,image_file_ids,source_message,created_at"
+    )
+    .eq("block_key", blockKey)
+    .order("created_at", { ascending: true })
+    .order("message_id", { ascending: true, nullsFirst: false });
+
+  if (error) throw new Error(error.message);
+  return (data ?? []) as TelegramBlockFragmentRow[];
+}
+
+async function hasOpenBlockFragments(blockKey: string) {
+  const supabase = createAdminClient();
+  const { data, error } = await supabase
+    .from("telegram_block_fragments")
+    .select("id")
+    .eq("block_key", blockKey)
+    .limit(1);
+
+  if (error) throw new Error(error.message);
+  return Boolean(data?.length);
+}
+
+function assembleBlockFromFragments(
+  fragments: TelegramBlockFragmentRow[],
+  source: { sourceChatId: string; sourceChatTitle?: string }
+): TelegramGroupStockBlock {
   return {
-    ...existingBlock,
-    ...block,
-    createdAt: existingBlock.createdAt,
-    imageFileIds: [...new Set([...existingBlock.imageFileIds, ...block.imageFileIds])].slice(0, 15),
-    sourceMessages: mergeSourceMessages(existingBlock.sourceMessages, block.sourceMessages),
-    texts: [...new Set([...existingBlock.texts, ...block.texts])],
-    updatedAt: block.updatedAt
+    createdAt: fragments[0]?.created_at ?? new Date().toISOString(),
+    imageFileIds: [...new Set(fragments.flatMap((fragment) => fragment.image_file_ids ?? []))].slice(0, 15),
+    sourceChatId: source.sourceChatId,
+    sourceChatTitle:
+      source.sourceChatTitle ??
+      fragments.find((fragment) => fragment.source_chat_title)?.source_chat_title ??
+      undefined,
+    sourceMessageId: fragments.find((fragment) => fragment.message_id)?.message_id ?? undefined,
+    sourceMessages: mergeSourceMessages(
+      ...fragments
+        .map((fragment) => fragment.source_message)
+        .filter((sourceMessage): sourceMessage is TelegramStockSourceMessage => Boolean(sourceMessage))
+    ),
+    texts: [
+      ...new Set(
+        fragments.map((fragment) => fragment.text).filter((text): text is string => Boolean(text))
+      )
+    ],
+    updatedAt: fragments[fragments.length - 1]?.created_at ?? new Date().toISOString()
   };
 }
 
-function blockContainsFragment(block: TelegramGroupStockBlock | undefined, fragment: TelegramGroupStockBlock) {
-  if (!block) return false;
+async function flushBlockFragments(
+  blockKey: string,
+  source: { sourceChatId: string; sourceChatTitle?: string },
+  notify = true
+) {
+  // Give album stragglers a moment to land before assembling the block.
+  await sleep(TELEGRAM_GROUP_CLOSE_DELAY_MS);
+  const fragments = await loadBlockFragments(blockKey);
+  if (!fragments.length) return false;
 
-  return (
-    fragment.imageFileIds.every((fileId) => block.imageFileIds.includes(fileId)) &&
-    fragment.texts.every((text) => block.texts.includes(text))
-  );
+  const block = assembleBlockFromFragments(fragments, source);
+  const queued = await queueGroupBlock(block, notify);
+
+  const supabase = createAdminClient();
+  const { error } = await supabase
+    .from("telegram_block_fragments")
+    .delete()
+    .in(
+      "id",
+      fragments.map((fragment) => fragment.id)
+    );
+  if (error) throw new Error(error.message);
+
+  return queued;
+}
+
+async function listFragmentBlockSources(blockKeyLike?: string) {
+  const supabase = createAdminClient();
+  let query = supabase
+    .from("telegram_block_fragments")
+    .select("block_key,source_chat_id,source_chat_title");
+  if (blockKeyLike) {
+    query = query.like("block_key", blockKeyLike);
+  }
+  const { data, error } = await query;
+  if (error) throw new Error(error.message);
+
+  const sources = new Map<string, { sourceChatId: string; sourceChatTitle?: string }>();
+  for (const row of data ?? []) {
+    if (!sources.has(row.block_key)) {
+      sources.set(row.block_key, {
+        sourceChatId: row.source_chat_id,
+        sourceChatTitle: row.source_chat_title ?? undefined
+      });
+    }
+  }
+  return sources;
+}
+
+async function flushPrivateRecoveryFragments(privateChatId: number | string, notify = true) {
+  const sources = await listFragmentBlockSources(`private-recovery:${privateChatId}:%`);
+  let flushed = false;
+  for (const [blockKey, source] of sources) {
+    flushed =
+      (await flushBlockFragments(
+        blockKey,
+        { ...source, sourceChatTitle: source.sourceChatTitle ?? "Telegram private recovery" },
+        notify
+      )) || flushed;
+  }
+  return flushed;
 }
 
 function isGroupStockFragment(text: string, imageFileIds: string[]) {
@@ -613,37 +748,6 @@ async function getGroupQueueEdit(key: string) {
   return getGroupQueueEdits(await getSettings())[key] ?? null;
 }
 
-async function saveGroupBlock(key: string, block: TelegramGroupStockBlock | null, mode: "replace" | "merge" = "replace") {
-  const settings = await getSettings();
-
-  if (!settings) {
-    throw new Error("Settings row was not found. Add settings first from the app.");
-  }
-
-  const blocks = {
-    ...getGroupBlocks(settings)
-  };
-
-  if (block) {
-    const existingBlock = mode === "merge" ? blocks[key] : null;
-    blocks[key] = existingBlock ? mergeGroupBlock(existingBlock, block) : block;
-  } else {
-    delete blocks[key];
-  }
-
-  await saveTelegramRuntimeMap("telegram_group_stock_blocks", blocks);
-}
-
-async function appendGroupBlockFragment(key: string, fragment: TelegramGroupStockBlock) {
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    await saveGroupBlock(key, fragment, "merge");
-    await sleep(120 * (attempt + 1));
-
-    const latestBlock = getGroupBlocks(await getSettings())[key];
-    if (blockContainsFragment(latestBlock, fragment)) return;
-  }
-}
-
 function shouldQueueParsedGroupBlock(parsedBlock: ReturnType<typeof parseGroupBlock>) {
   if (!parsedBlock.accountTitle && !parsedBlock.imageFileIds.length && !parsedBlock.note && typeof parsedBlock.sellingPrice !== "number") {
     return false;
@@ -668,13 +772,31 @@ async function queueGroupBlock(block: TelegramGroupStockBlock, notify = true) {
   const parsedBlock = parseGroupBlock(block, settingsCategories);
   const now = new Date().toISOString();
 
-  if (!shouldQueueParsedGroupBlock(parsedBlock)) return false;
+  const hasStockContent = Boolean(
+    parsedBlock.accountTitle || parsedBlock.imageFileIds.length || parsedBlock.note || parsedBlock.secretCode
+  );
+  if (!shouldQueueParsedGroupBlock(parsedBlock) && !hasStockContent) {
+    // Never drop a block silently: tell the owner what was ignored.
+    if (notify && (block.texts.length || block.imageFileIds.length)) {
+      await notifyAllowedUsersText(
+        `Ignored a non-stock block from ${block.sourceChatTitle ?? block.sourceChatId} (${block.texts.length} message(s), ${block.imageFileIds.length} image(s)). Nothing was added.`
+      );
+    }
+    return true;
+  }
 
   const duplicateStock = parsedBlock.accountTitle
     ? await isDuplicateStockAccount(parsedBlock.secretCode, parsedBlock.accountTitle)
     : false;
 
-  if (duplicateStock) return true;
+  if (duplicateStock) {
+    if (notify) {
+      await notifyAllowedUsersText(
+        `Duplicate skipped: ${parsedBlock.secretCode ?? parsedBlock.accountTitle} from ${block.sourceChatTitle ?? block.sourceChatId} is already on the site.`
+      );
+    }
+    return true;
+  }
 
   const duplicateQueueItem = parsedBlock.accountTitle
     ? findGroupQueueDuplicate(
@@ -737,17 +859,9 @@ async function queueGroupBlock(block: TelegramGroupStockBlock, notify = true) {
 }
 
 async function flushOpenGroupBlocks(notify = false) {
-  await sleep(TELEGRAM_GROUP_CLOSE_DELAY_MS);
-  const settings = await getSettings();
-  const blocks = getGroupBlocks(settings);
-
-  for (const [key, block] of Object.entries(blocks)) {
-    if (!block.texts.length && !block.imageFileIds.length) continue;
-
-    const queued = await queueGroupBlock(block, notify);
-    if (queued) {
-      await saveGroupBlock(key, null);
-    }
+  const sources = await listFragmentBlockSources();
+  for (const [blockKey, source] of sources) {
+    await flushBlockFragments(blockKey, source, notify);
   }
 }
 
@@ -1455,6 +1569,12 @@ async function notifyAllowedUsersStockAdded(
   );
 }
 
+async function notifyAllowedUsersText(messageText: string) {
+  await Promise.all(
+    [...getAllowedUserIds()].map((allowedUserId) => sendTelegramMessage(allowedUserId, messageText))
+  );
+}
+
 async function notifyAllowedUsersImportError(error: unknown, context: string) {
   const message = error instanceof Error ? error.message : "Unknown error";
   await Promise.all(
@@ -1805,54 +1925,20 @@ async function handleStockBlockMessage(
   if (!sourceChatId) return false;
 
   const blockKey = source.blockKey;
-  const existingBlock = getGroupBlocks(settings)[blockKey];
 
   if (isCheckmarkSeparator(message, text)) {
-    if (existingBlock && (existingBlock.texts.length || existingBlock.imageFileIds.length)) {
-      await sleep(TELEGRAM_GROUP_CLOSE_DELAY_MS);
-      const latestBlock = getGroupBlocks(await getSettings())[blockKey] ?? existingBlock;
-      const queued = await queueGroupBlock(latestBlock);
-      if (queued) {
-        await saveGroupBlock(blockKey, null);
-      }
-    }
-
-    await saveGroupBlock(blockKey, {
-      createdAt: now,
-      imageFileIds: [],
-      sourceChatId,
-      sourceChatTitle,
-      sourceMessageId,
-      sourceMessages: [],
-      texts: [],
-      updatedAt: now
-    });
+    await flushBlockFragments(blockKey, { sourceChatId, sourceChatTitle });
     return true;
   }
 
-  if (existingBlock) {
-    await appendGroupBlockFragment(blockKey, {
-      ...existingBlock,
-      imageFileIds,
-      sourceMessageId: existingBlock.sourceMessageId ?? sourceMessageId,
-      sourceMessages: mergeSourceMessages(sourceMessageFromTelegramMessage(message, text, imageFileIds, sourceMessageId)),
-      texts: text ? [text] : [],
-      updatedAt: now
-    });
-    return true;
-  }
-
-  if (isGroupStockFragment(text, imageFileIds)) {
-    await appendGroupBlockFragment(blockKey, {
-      createdAt: now,
-      imageFileIds,
-      sourceChatId,
-      sourceChatTitle,
-      sourceMessageId,
-      sourceMessages: mergeSourceMessages(sourceMessageFromTelegramMessage(message, text, imageFileIds, sourceMessageId)),
-      texts: text ? [text] : [],
-      updatedAt: now
-    });
+  if (isGroupStockFragment(text, imageFileIds) || (await hasOpenBlockFragments(blockKey))) {
+    await insertBlockFragment(
+      blockKey,
+      { sourceChatId, sourceChatTitle, sourceMessageId },
+      message,
+      text,
+      imageFileIds
+    );
     return true;
   }
 
@@ -2016,8 +2102,6 @@ async function handlePrivateRecoveryMessage(message: TelegramMessage, text: stri
   const forwardSource = getForwardSource(message);
   const sourceChatId = forwardSource?.chatId ?? String(privateChatId);
   const blockKey = privateRecoveryBlockKey(sourceChatId, privateChatId);
-  const settings = await getSettings();
-  const existingBlock = getGroupBlocks(settings)[blockKey];
   const imageFileIds = getImageFileIds(message);
   if (text.startsWith("/")) return false;
 
@@ -2025,11 +2109,14 @@ async function handlePrivateRecoveryMessage(message: TelegramMessage, text: stri
     return true;
   }
 
-  const hasOpenRecoveryContent = Boolean(existingBlock && (existingBlock.texts.length || existingBlock.imageFileIds.length));
+  if (isCheckmarkSeparator(message, text)) {
+    await flushPrivateRecoveryFragments(privateChatId);
+    return true;
+  }
+
+  const hasOpenRecoveryContent = await hasOpenBlockFragments(blockKey);
   const shouldHandle =
-    isCheckmarkSeparator(message, text) ||
-    hasOpenRecoveryContent ||
-    Boolean(forwardSource && isGroupStockFragment(text, imageFileIds));
+    hasOpenRecoveryContent || Boolean(forwardSource && isGroupStockFragment(text, imageFileIds));
 
   if (!shouldHandle) return false;
 
