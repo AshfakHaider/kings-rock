@@ -624,6 +624,38 @@ async function flushPrivateRecoveryFragments(privateChatId: number | string, not
   return flushed;
 }
 
+// A checkmark opens recovery mode via a marker fragment. If only stale
+// markers remain (no real content for 30+ minutes), clear them so plain
+// forwards go back to the normal draft import flow.
+async function hasOpenPrivateRecoveryContent(privateChatId: number | string) {
+  const supabase = createAdminClient();
+  const { data, error } = await supabase
+    .from("telegram_block_fragments")
+    .select("id,text,image_file_ids,created_at")
+    .like("block_key", `private-recovery:${privateChatId}:%`);
+  if (error) throw new Error(error.message);
+  if (!data?.length) return false;
+
+  const hasContent = data.some(
+    (fragment) => fragment.text || (fragment.image_file_ids?.length ?? 0) > 0
+  );
+  if (hasContent) return true;
+
+  const newestMarkerAt = Math.max(
+    ...data.map((fragment) => new Date(fragment.created_at).getTime())
+  );
+  if (Date.now() - newestMarkerAt <= 30 * 60 * 1000) return true;
+
+  await supabase
+    .from("telegram_block_fragments")
+    .delete()
+    .in(
+      "id",
+      data.map((fragment) => fragment.id)
+    );
+  return false;
+}
+
 function isGroupStockFragment(text: string, imageFileIds: string[]) {
   if (imageFileIds.length) return true;
   if (!text || text.startsWith("/")) return false;
@@ -2111,10 +2143,20 @@ async function handlePrivateRecoveryMessage(message: TelegramMessage, text: stri
 
   if (isCheckmarkSeparator(message, text)) {
     await flushPrivateRecoveryFragments(privateChatId);
+    // The checkmark also opens the next recovery block. The marker fragment
+    // makes following forwards route here even when Telegram hides the
+    // forward origin, instead of falling into the draft flow.
+    await insertBlockFragment(
+      privateRecoveryBlockKey(privateChatId, privateChatId),
+      { sourceChatId: String(privateChatId), sourceChatTitle: "Telegram private recovery" },
+      message,
+      "",
+      []
+    );
     return true;
   }
 
-  const hasOpenRecoveryContent = await hasOpenBlockFragments(blockKey);
+  const hasOpenRecoveryContent = await hasOpenPrivateRecoveryContent(privateChatId);
   const shouldHandle =
     hasOpenRecoveryContent || Boolean(forwardSource && isGroupStockFragment(text, imageFileIds));
 
